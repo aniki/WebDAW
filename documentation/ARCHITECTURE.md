@@ -249,15 +249,125 @@ Tokens de design dans `src/styles/tokens.css` (variables CSS `:root`). Styles gl
 
 ## Performance et latence
 
-| Technique | Bénéfice |
-|---|---|
-| `meterStore` séparé | Les writes 60fps (meters, playhead) ne re-rendent pas les vues musicales |
-| MIDI hot path synchrone | `onmidimessage` → `engine.noteOn` sans aucun setState ni await |
-| Latence MIDI via rAF | Le readout de latence est poussé vers React au maximum 60fps, jamais dans le hot path |
-| `maxPolyphony = 32` | Évite le voice stealing lors de répétitions rapides d'accords |
-| NoteOff à T+8ms, NoteOn à T+16ms | Garantit l'ordre audio lors de ré-attaques rapides |
-| Voice pre-warm | 8 voix silencieuses pré-allouées → zéro latence d'allocation sur les premiers accords |
-| Canvas pour les visualiseurs | Scope et Spectrum lisent les Analysers via rAF, pas de state React impliqué |
+Cette section documente les problèmes de latence et de drops audio rencontrés et résolus, avec les causes racines, les fichiers concernés et les symptômes permettant de les rediagnostiquer.
+
+---
+
+### Problème 1 — Re-renders React bloquant le handler MIDI
+
+**Fichier :** `src/audio/useMidi.ts`
+
+**Symptôme :** Notes MIDI perdues aléatoirement, surtout en jeu rapide. Fréquence variable selon la charge de l'interface.
+
+**Cause :** Le navigateur a un seul thread JS. `onmidimessage` et React partagent ce thread. Si un handler MIDI appelait `setState` (ou Zustand `set()`), cela déclenchait un re-render React synchrone. Les messages MIDI suivants attendaient en file pendant ce render — certains étaient retardés ou traités trop tard.
+
+**Solution :** Le hot path MIDI est entièrement synchrone. `onmidimessage` → `engine.noteOn()` sans aucun appel React. La mesure de latence est accumulée dans une variable locale (`pendingQueue`, `pendingHw`) et poussée vers `meterStore` uniquement via `requestAnimationFrame` (max 60fps, complètement découplé des notes).
+
+```
+onmidimessage
+  ├─ engine.noteOn()          ← synchrone, aucun setState
+  └─ pendingQueue = ...       ← accumulation locale, pas de store
+      └─ rAF → meterStore.setMidiLatency()   ← découplé, max 60fps
+```
+
+**Règle à ne pas casser :** Ne jamais appeler `set()` d'un store Zustand (ni `setState` React) depuis `onmidimessage` directement.
+
+---
+
+### Problème 2 — `await startAudio()` dans le hot path
+
+**Fichier :** `src/audio/useMidi.ts`, `src/audio/useAudioSync.ts`
+
+**Symptôme :** Légère latence perçue sur chaque note, plus marquée au début de la session.
+
+**Cause :** L'ancienne version appelait `await startAudio()` à chaque `noteOn`. Même quand l'AudioContext était déjà démarré, l'`await` ajoutait un tick de microtask (~0.1ms), et `engine.ensureStarted()` vérifiait inutilement l'état à chaque note.
+
+**Solution :** Vérification synchrone de `engine.isStarted` avant d'entrer dans le hot path. Si l'audio n'est pas démarré, `startAudio()` est appelé en fire-and-forget et la première note est sacrifiée (cas extrêmement rare en pratique : l'audio est démarré dès le premier Play ou la première frappe clavier).
+
+```ts
+// useMidi.ts — hot path
+if (!engine.isStarted) { startAudio(); return; }  // sacrifie la 1ère note
+engine.noteOn(note, vel, audioTime);               // synchrone
+```
+
+---
+
+### Problème 3 — Drops en polyphonie : voice stealing
+
+**Fichiers :** `src/audio/synth.ts`, `src/audio/useMidi.ts`
+
+**Symptôme :** Notes systématiquement perdues lors de répétitions rapides d'accords (ex. accord de 3 notes répété 4–5 fois/seconde). Pire avec les presets à longue release.
+
+**Cause :** `PolySynth` gère un pool de voix `MonoSynth`. Une voix reste allouée pendant toute la durée de sa release (enveloppe encore active). Avec `maxPolyphony = 12` et un accord de 3 notes ayant une release de 0.5s, répété 5 fois/seconde :
+- Après 2 secondes → 5 accords × 3 voix = 15 voix en cours de release
+- Le pool de 12 est épuisé → Tone.js vole la voix la plus ancienne (voice stealing)
+- Le vol peut couper une note en cours ou empêcher la nouvelle de sonner
+
+**Solution :** `maxPolyphony = 32` dans `SynthInstrument` (`src/audio/synth.ts`). Avec 32 voix, un accord de 3 notes avec 0.5s de release peut être répété ~10 fois/seconde avant d'atteindre la limite — au-delà de ce qu'un musicien peut physiquement jouer.
+
+```ts
+// synth.ts
+this.poly = new Tone.PolySynth(Tone.MonoSynth);
+this.poly.maxPolyphony = 32;  // était 12 — insuffisant pour jeu rapide avec release longue
+```
+
+**À surveiller :** Si des drops réapparaissent avec des presets à release très longue (> 1s) et du jeu extrêmement rapide, augmenter encore `maxPolyphony` ou réduire la release du preset.
+
+---
+
+### Problème 4 — Drops en polyphonie : allocation paresseuse des voix
+
+**Fichiers :** `src/audio/engine.ts` (`warmupPreview`)
+
+**Symptôme :** Les premières notes d'une session (avant toute note jouée) sont parfois perdues, surtout les accords. N'arrive qu'une fois par preset chargé.
+
+**Cause :** Tone.js `PolySynth` crée ses voix `MonoSynth` de façon paresseuse — à la première demande. Créer un `MonoSynth` implique de créer plusieurs `AudioNode` Web Audio, ce qui prend ~2–5ms. Si plusieurs notes d'un accord demandent simultanément une nouvelle voix, certaines arrivent trop tard pour leur heure schedulée et sont droppées silencieusement.
+
+**Solution :** `warmupPreview()` dans `engine.ts`, appelé à chaque création d'un `SynthInstrument` preview. Déclenche 8 notes silencieuses (vélocité 0.0001) 50ms dans le futur pour pré-allouer les voix sans son audible.
+
+```ts
+// engine.ts
+private warmupPreview() {
+  const t = Tone.now() + 0.05;
+  for (let i = 0; i < 8; i++) {
+    this.preview.triggerAttackRelease("C4", 0.001, t, 0.0001);
+  }
+}
+```
+
+---
+
+### Problème 5 — Confusion NoteOff / NoteOn lors de répétitions rapides
+
+**Fichier :** `src/audio/useMidi.ts`
+
+**Symptôme :** Lors de répétitions très rapides du même accord, certaines notes ne sonnent pas ou sonnent étrangement (déclenchement sur une voix en cours de release).
+
+**Cause :** Avec un lookahead unique (ex. `Tone.now() + 10ms`) pour NoteOff et NoteOn, lors d'une répétition rapide les événements se retrouvent schedulés au même instant audio. Le `PolySynth` peut recevoir un NoteOn pour C4 alors que le NoteOff de C4 n'a pas encore été traité par le thread audio — il essaie de déclencher C4 sur une voix qui se croit encore active.
+
+**Solution :** Lookahead asymétrique : NoteOff à `T+8ms`, NoteOn à `T+16ms`. Le gap de 8ms garantit que la release est toujours amorcée avant la nouvelle attaque, même si les messages MIDI arrivent dans la même milliseconde JS. Ces valeurs restent dans le buffer hardware (typiquement 10–20ms), donc aucune latence perçue supplémentaire.
+
+```ts
+// useMidi.ts
+engine.noteOn(note, vel, Tone.now() + 0.016);   // NoteOn : T+16ms
+engine.noteOff(note,      Tone.now() + 0.008);   // NoteOff : T+8ms → toujours avant le NoteOn suivant
+```
+
+**À surveiller :** Si le buffer hardware est inférieur à 16ms (carte son pro avec petit buffer), le NoteOn serait schedulé dans le passé et Tone.js le jouerait immédiatement — ce qui est acceptable. Le risque inverse (NoteOff après NoteOn) disparaît dès que le buffer est ≥ 16ms.
+
+---
+
+### Récapitulatif des décisions de performance
+
+| Technique | Fichier | Bénéfice |
+|---|---|---|
+| `meterStore` séparé | `src/state/meterStore.ts` | Writes 60fps sans re-render des vues musicales |
+| MIDI hot path synchrone | `src/audio/useMidi.ts` | Zéro overhead React dans `onmidimessage` |
+| Latence MIDI via rAF | `src/audio/useMidi.ts` | Readout découplé des notes (max 60fps) |
+| `maxPolyphony = 32` | `src/audio/synth.ts` | Évite le voice stealing en jeu rapide |
+| NoteOff T+8ms / NoteOn T+16ms | `src/audio/useMidi.ts` | Ordre garanti pour ré-attaques rapides |
+| Voice pre-warm (8 voix) | `src/audio/engine.ts` | Zéro latence d'allocation sur premiers accords |
+| Canvas pour visualiseurs | `src/components/Visualizers.tsx` | Scope/Spectrum via rAF, pas de state React |
 
 ---
 
